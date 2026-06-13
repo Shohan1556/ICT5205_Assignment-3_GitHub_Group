@@ -1,0 +1,238 @@
+DEPLOYMENT INSTRUCTIONS
+=======================
+ICT5205 Cloud Computing — Assignment 3
+News Sentiment Analysis System — AWS Serverless Pipeline
+Group: Muhammad Zihadul Islam (240198), Sheikh Ehsanul Haque (240264),
+       MD Sajjad Hossain Limon (250064), Abu Tawhid Shohan (240288)
+
+Live Application URL:
+  http://news-sentiment-dashboard-240288.s3-website-us-east-1.amazonaws.com
+
+API Endpoint:
+  https://28v3322jfc.execute-api.us-east-1.amazonaws.com/prod/analyze
+
+AWS Region: us-east-1 (N. Virginia)
+AWS Account: 295372389098
+
+-------------------------------------------------------------------
+PREREQUISITES
+-------------------------------------------------------------------
+- AWS account with console access
+- IAM permissions to create: IAM roles, Lambda, SQS, DynamoDB,
+  API Gateway, S3, and CloudWatch access
+- Python 3.12 runtime (handled by Lambda — no local install needed)
+- All steps performed in AWS Management Console (us-east-1 region)
+
+-------------------------------------------------------------------
+STEP 1 — Create IAM Execution Role
+-------------------------------------------------------------------
+1. Go to IAM > Roles > Create role
+2. Trusted entity: AWS service | Use case: Lambda
+3. Attach these managed policies:
+     - AmazonDynamoDBFullAccess
+     - AmazonS3FullAccess
+     - AmazonSQSFullAccess
+     - ComprehendFullAccess
+     - ComprehendDataAccessRolePolicy
+     - CloudWatchEventsFullAccess
+     - CloudWatchAPIKeyAccess
+4. Role name: news-sentiment-role
+5. Click Create role
+
+-------------------------------------------------------------------
+STEP 2 — Create SQS Queue
+-------------------------------------------------------------------
+1. Go to Amazon SQS > Create queue
+2. Type: Standard
+3. Name: news-sentiment-queue
+4. Leave all defaults > Create queue
+5. Note the Queue URL and ARN for later use
+6. Click Edit on the queue
+7. Change Visibility timeout: 30s → 70s  (CRITICAL: must exceed Lambda timeout)
+8. Save
+
+Queue URL format:
+  https://sqs.us-east-1.amazonaws.com/<ACCOUNT_ID>/news-sentiment-queue
+
+-------------------------------------------------------------------
+STEP 3 — Create DynamoDB Table
+-------------------------------------------------------------------
+1. Go to DynamoDB > Tables > Create table
+2. Table name: SentimentResults
+3. Partition key: topic (String)
+4. Sort key: timestamp (String)
+5. Table settings: Default settings (On-demand)
+6. Click Create table — wait for status: Active
+
+-------------------------------------------------------------------
+STEP 4 — Create Lambda Function 1 (Ingest)
+-------------------------------------------------------------------
+1. Go to Lambda > Functions > Create function
+2. Author from scratch
+3. Function name: news-ingest-function
+4. Runtime: Python 3.12
+5. Architecture: x86_64
+6. Permissions: Use existing role > news-sentiment-role
+7. Click Create function
+
+8. Configuration > General configuration > Edit:
+     Memory: 256 MB
+     Timeout: 0 min 30 sec
+
+9. Configuration > Environment variables > Edit > Add:
+     Key: SQS_QUEUE_URL
+     Value: <your queue URL from Step 2>
+
+     Key: NEWS_API_KEY
+     Value: demo
+
+10. Code tab: replace default code with contents of code/lambda_ingest.py
+11. Click Deploy
+
+-------------------------------------------------------------------
+STEP 5 — Create Lambda Function 2 (Process)
+-------------------------------------------------------------------
+1. Go to Lambda > Functions > Create function
+2. Author from scratch
+3. Function name: news-process-function
+4. Runtime: Python 3.12
+5. Architecture: x86_64
+6. Permissions: Use existing role > news-sentiment-role
+7. Click Create function
+
+8. Configuration > General configuration > Edit:
+     Memory: 256 MB
+     Timeout: 1 min 0 sec
+
+9. Configuration > Environment variables > Edit > Add:
+     Key: DYNAMODB_TABLE
+     Value: SentimentResults
+
+     Key: SQS_QUEUE_URL
+     Value: <your queue URL from Step 2>
+
+10. Configuration > Triggers > Add trigger:
+      Source: SQS
+      Queue: news-sentiment-queue
+      Batch size: 5
+      Click Add
+
+11. Code tab: replace default code with contents of code/lambda_process.py
+12. Click Deploy
+
+-------------------------------------------------------------------
+STEP 6 — Create API Gateway
+-------------------------------------------------------------------
+1. Go to API Gateway > Create API > REST API > Build
+2. API name: news-sentiment-api
+3. Endpoint type: Regional
+4. Click Create API
+
+5. Resources > Create resource:
+     Resource name: analyze
+     Resource path: /analyze
+     Enable CORS: YES (tick checkbox)
+     Click Create resource
+
+6. With /analyze selected > Create method:
+     Method type: POST
+     Integration type: Lambda function
+     Lambda proxy integration: YES (enable toggle)
+     Lambda function: news-ingest-function
+     Click Create method
+
+7. Deploy API:
+     Click "Deploy API"
+     Stage: *New stage*
+     Stage name: prod
+     Click Deploy
+
+8. Note the Invoke URL from the Stage details page:
+     https://<api-id>.execute-api.us-east-1.amazonaws.com/prod
+     Full endpoint: <Invoke URL>/analyze
+
+-------------------------------------------------------------------
+STEP 7 — Create S3 Frontend Bucket
+-------------------------------------------------------------------
+1. Go to S3 > Create bucket
+2. Bucket name: news-sentiment-dashboard-<your-student-id>
+3. Region: us-east-1
+4. Block all public access: UNCHECK (untick)
+5. Acknowledge the public access warning
+6. Click Create bucket
+
+7. Open bucket > Properties tab:
+     Static website hosting > Edit
+     Enable: YES
+     Index document: index.html
+     Click Save changes
+
+8. Permissions tab > Bucket policy > Edit:
+     Paste this policy (replace BUCKET_NAME with your bucket name):
+
+     {
+         "Version": "2012-10-17",
+         "Statement": [
+             {
+                 "Sid": "PublicReadGetObject",
+                 "Effect": "Allow",
+                 "Principal": "*",
+                 "Action": "s3:GetObject",
+                 "Resource": "arn:aws:s3:::BUCKET_NAME/*"
+             }
+         ]
+     }
+
+     Click Save changes
+
+9. IMPORTANT: Before uploading index.html, open the file and update
+   the API_URL variable on line ~195:
+     const API_URL = 'https://<your-api-id>.execute-api.us-east-1.amazonaws.com/prod/analyze';
+
+10. Upload index.html from code/ folder
+11. Your app is live at the Bucket website endpoint shown in Properties
+
+-------------------------------------------------------------------
+STEP 8 — Verify End-to-End
+-------------------------------------------------------------------
+1. Open the S3 website URL in a browser
+2. Click a topic button (e.g. Technology)
+3. Wait ~8-10 seconds for results to appear
+4. Verify in DynamoDB > SentimentResults > Explore table items
+   - You should see 5 new records with topic = your chosen topic
+5. Verify in Lambda > news-process-function > Monitor > View CloudWatch logs
+   - You should see "Processed: headline -> SENTIMENT" log entries
+   - Final line: "Summary: N processed, 0 errors"
+
+-------------------------------------------------------------------
+TROUBLESHOOTING
+-------------------------------------------------------------------
+- 403 on S3 URL: Check bucket policy and Block public access is off
+- CORS error in browser: Ensure CORS is enabled on /analyze resource in API Gateway
+- SQS trigger error: Ensure SQS visibility timeout (70s) > Lambda timeout (60s)
+- Lambda AccessDeniedException: Check all 7 policies are attached to the IAM role
+- DynamoDB write error: Ensure DYNAMODB_TABLE env var matches table name exactly
+- Empty results: Check CloudWatch logs for news-process-function for error details
+
+-------------------------------------------------------------------
+SERVICES USED (9 total)
+-------------------------------------------------------------------
+1. AWS IAM         — Execution role and policies
+2. Amazon S3       — Frontend hosting + static website
+3. Amazon API Gateway — REST API (POST /analyze)
+4. AWS Lambda      — news-ingest-function (Python 3.12)
+5. Amazon SQS      — news-sentiment-queue (Standard, batch 5)
+6. AWS Lambda      — news-process-function (Python 3.12)
+7. AWS Comprehend  — detect_sentiment API (NLP)
+8. Amazon DynamoDB — SentimentResults table
+9. Amazon CloudWatch — Lambda logs and metrics
+
+-------------------------------------------------------------------
+ESTIMATED AWS FREE TIER USAGE
+-------------------------------------------------------------------
+Lambda:     1M free requests/month — well within limits for demo
+SQS:        1M free requests/month — well within limits
+DynamoDB:   25 GB free storage, 25 WCU/RCU — well within limits
+Comprehend: 50K units free/month (first 12 months)
+S3:         5 GB free storage — well within limits
+API Gateway: 1M calls/month free (first 12 months)
